@@ -16,6 +16,7 @@ from pdu_stub.main import app as pdu_app
 @pytest.fixture(autouse=True)
 def _reset_stub() -> None:
     pdu_app.state.outlets = {}
+    pdu_app.state.measurements = {}
 
 
 def pdu_settings(outlet_id: str, **overrides: Any) -> None:
@@ -47,6 +48,7 @@ class Harness:
         steady: float,
         *,
         wait: bool = True,
+        measure_peak: bool = False,
     ) -> httpx.Response:
         return await self.client.post(
             f"/outlets/{outlet_id}/power-on",
@@ -54,11 +56,17 @@ class Harness:
                 "peak_amps": peak,
                 "steady_amps": steady,
                 "wait_for_capacity": wait,
+                "measure_peak": measure_peak,
             },
         )
 
     async def outlet(self, outlet_id: str) -> dict:
         response = await self.client.get(f"/outlets/{outlet_id}")
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    async def measurement(self, command_id: str) -> dict:
+        response = await self.client.get(f"/measurements/{command_id}")
         assert response.status_code == 200, response.text
         return response.json()
 

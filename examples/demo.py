@@ -10,6 +10,11 @@ Scenarios
    non-execution, then all quota is released.
 4. Parallel start: an outlet with enough remaining quota starts even though
    another outlet is waiting for quota and a third is in ack-timeout.
+5. Peak measurement: the shared recorder measures the real inrush peak and
+   the result is checked against the declared peak.
+6. Recorder handover: a second measurement waits for the recorder; a delayed
+   peak report still lands on the first command.
+7. Interrupted sampling: no valid peak, and the recorder moves on.
 
 Usage (stack running):
     python examples/demo.py
@@ -42,11 +47,25 @@ def show(title: str, body: dict) -> None:
             "ack_received",
             "outlet_power",
             "outlet_stable",
+            "measurement_state",
+            "measured_peak_amps",
+            "exceeds_declared",
+            "recorder_held",
             "message",
         )
         if key in body
     }
     print(f"  {title}: {fields}")
+
+
+async def show_measurement(rest: httpx.AsyncClient, command_id: str, title: str) -> dict:
+    body = (await rest.get(f"/measurements/{command_id}")).json()
+    print(
+        f"  {title}: state={body['state']} measured={body['measured_peak_amps']} "
+        f"declared={body['declared_peak_amps']} exceeds={body['exceeds_declared']} "
+        f"valid={body['valid_peak']} recorder_held={body['recorder_held']}"
+    )
+    return body
 
 
 async def reset(rest: httpx.AsyncClient, pdu: httpx.AsyncClient) -> None:
@@ -199,6 +218,127 @@ async def scenario_parallel(
     print()
 
 
+async def wait_measurement(
+    rest: httpx.AsyncClient, command_id: str, states: set[str], timeout: float = 10
+) -> dict:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    last: dict = {}
+    while loop.time() < deadline:
+        last = (await rest.get(f"/measurements/{command_id}")).json()
+        if last.get("state") in states:
+            return last
+        await asyncio.sleep(0.15)
+    raise RuntimeError(f"{command_id} measurement did not reach {states}; last={last}")
+
+
+async def scenario_measure_peak(
+    rest: httpx.AsyncClient, pdu: httpx.AsyncClient
+) -> None:
+    print("== 5) Peak measurement vs declared peak ==")
+    await reset(rest, pdu)
+    # E1's replacement server actually draws 9.4 A inrush; declared is 9 A.
+    await pdu.put(
+        "/pdu/outlets/E1/settings",
+        json={
+            "mode": "ok",
+            "stable_delay_s": 1.0,
+            "sample_amps": [1.2, 5.1, 9.4, 6.0, 3.1],
+            "sample_interval_s": 0.15,
+        },
+    )
+    issued = (await rest.post(
+        "/outlets/E1/power-on",
+        json={"peak_amps": 9, "steady_amps": 3, "measure_peak": True},
+    )).json()
+    show("issued (measuring)", issued)
+    command_id = issued["command_id"]
+    branch = (await rest.get("/branch")).json()
+    print(f"  recorder: busy={branch['recorder_busy']} outlet={branch['recorder_outlet_id']}")
+
+    done = await wait_measurement(rest, command_id, {"ready"})
+    await show_measurement(rest, command_id, "measurement ready")
+    if done["exceeds_declared"]:
+        print("  -> measured peak EXCEEDS the declared 9 A: report does not match\n")
+    else:
+        print("  -> measured peak within the declared 9 A\n")
+
+
+async def scenario_recorder_handover(
+    rest: httpx.AsyncClient, pdu: httpx.AsyncClient
+) -> None:
+    print("== 6) Recorder handover with a late peak report ==")
+    await reset(rest, pdu)
+    # F1's peak report is delayed 2 s past the end of sampling; F2 waits for
+    # the recorder; G1 is a plain power-on that only needs branch capacity.
+    await pdu.put(
+        "/pdu/outlets/F1/settings",
+        json={
+            "mode": "ok",
+            "stable_delay_s": 5,
+            "sample_amps": [2.0, 8.6],
+            "sample_interval_s": 0.3,
+            "peak_report_delay_s": 2.0,
+        },
+    )
+    await pdu.put(
+        "/pdu/outlets/F2/settings",
+        json={"mode": "ok", "stable_delay_s": 5, "sample_amps": [1.0, 4.2]},
+    )
+    await pdu.put("/pdu/outlets/G1/settings", json={"mode": "ok", "stable_delay_s": 5})
+
+    f1 = (await rest.post(
+        "/outlets/F1/power-on",
+        json={"peak_amps": 9, "steady_amps": 3, "measure_peak": True},
+    )).json()
+    show("F1 issued (measuring)", f1)
+    f2 = (await rest.post(
+        "/outlets/F2/power-on",
+        json={"peak_amps": 5, "steady_amps": 2, "measure_peak": True},
+    )).json()
+    show("F2 waits for recorder", f2)
+    g1 = (await rest.post(
+        "/outlets/G1/power-on", json={"peak_amps": 5, "steady_amps": 2}
+    )).json()
+    show("G1 plain power-on proceeds", g1)
+
+    # F2 gets the recorder as soon as F1's sampling ends, while F1's peak
+    # report is still pending.
+    await wait_state(rest, "F2", {"starting", "stable"})
+    branch = (await rest.get("/branch")).json()
+    print(f"  recorder handed to: {branch['recorder_outlet_id']}")
+    await show_measurement(rest, f1["command_id"], "F1 report still pending")
+
+    done = await wait_measurement(rest, f1["command_id"], {"ready"}, timeout=15)
+    await show_measurement(rest, f1["command_id"], "F1 late report")
+    print("  -> the late peak is still attributed to F1's command id\n")
+
+
+async def scenario_interrupted_sampling(
+    rest: httpx.AsyncClient, pdu: httpx.AsyncClient
+) -> None:
+    print("== 7) Interrupted sampling: no valid peak ==")
+    await reset(rest, pdu)
+    await pdu.put(
+        "/pdu/outlets/H1/settings",
+        json={
+            "mode": "ok",
+            "stable_delay_s": 5,
+            "sample_amps": [1.0, 8.0, 9.0, 4.0],
+            "sample_interval_s": 0.2,
+            "interrupt_after_samples": 2,
+        },
+    )
+    issued = (await rest.post(
+        "/outlets/H1/power-on",
+        json={"peak_amps": 9, "steady_amps": 3, "measure_peak": True},
+    )).json()
+    command_id = issued["command_id"]
+    done = await wait_measurement(rest, command_id, {"interrupted"})
+    await show_measurement(rest, command_id, "interrupted")
+    print("  -> no valid peak for this command; the recorder is free again\n")
+
+
 async def main() -> int:
     async with httpx.AsyncClient(base_url=REST, timeout=10) as rest, \
             httpx.AsyncClient(base_url=PDU, timeout=10) as pdu:
@@ -213,6 +353,9 @@ async def main() -> int:
         await scenario_lost_ack(rest, pdu)
         await scenario_lost_rejection(rest, pdu)
         await scenario_parallel(rest, pdu)
+        await scenario_measure_peak(rest, pdu)
+        await scenario_recorder_handover(rest, pdu)
+        await scenario_interrupted_sampling(rest, pdu)
     print("All demo scenarios completed.")
     return 0
 

@@ -12,15 +12,18 @@ from .config import Settings
 from .models import (
     BranchSummary,
     LimitUpdate,
+    MeasurementProgress,
     OutletProgress,
     PowerOnRequest,
 )
 from .pdu import PduClient
 from .service import (
     BranchLimitNotSet,
+    CommandNotFound,
     InsufficientCapacity,
     LimitBelowUsage,
     OutletNotFound as ServiceOutletNotFound,
+    RecorderUnavailable,
     RestorationService,
 )
 
@@ -134,6 +137,16 @@ def create_app(
                     "used_amps": exc.summary.used_amps,
                 },
             )
+        except RecorderUnavailable as exc:
+            return JSONResponse(
+                status_code=status.HTTP_409_CONFLICT,
+                content={
+                    "detail": "shared peak recorder is busy",
+                    "code": "recorder_busy",
+                    "recorder_command_id": exc.summary.recorder_command_id,
+                    "recorder_outlet_id": exc.summary.recorder_outlet_id,
+                },
+            )
         return JSONResponse(
             status_code=(
                 status.HTTP_202_ACCEPTED if created else status.HTTP_200_OK
@@ -156,6 +169,30 @@ def create_app(
     async def list_outlets(request: Request) -> list[OutletProgress]:
         service = get_service(request)
         return await service.list_outlets()
+
+    @app.get(
+        "/measurements/{command_id}",
+        response_model=MeasurementProgress,
+        responses={404: {"description": "Unknown command id"}},
+    )
+    async def get_measurement(
+        command_id: str, request: Request
+    ) -> MeasurementProgress:
+        """Peak-measurement progress for one power-on command id.
+
+        Reports the measured peak once available and whether it exceeds the
+        declared peak. The peak report may arrive after the recorder has
+        already been handed to the next outlet; it is still attributed to
+        the original command.
+        """
+        service = get_service(request)
+        try:
+            return await service.get_measurement(command_id)
+        except CommandNotFound:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="no power-on command with this id",
+            )
 
     if os.getenv("ENABLE_ADMIN_RESET", "").lower() in {"1", "true", "yes"}:
         @app.post("/admin/reset", include_in_schema=False)

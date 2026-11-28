@@ -5,6 +5,11 @@ from __future__ import annotations
 import httpx
 
 
+class RecorderBusy(Exception):
+    """The PDU refused a measuring command because the shared recorder is
+    attached to another outlet. The command was not executed."""
+
+
 class PduClient:
     """Thin async client for the PDU endpoints the service depends on.
 
@@ -29,13 +34,21 @@ class PduClient:
         await self._client.aclose()
 
     async def power_on(
-        self, outlet_id: str, command_id: str, ack_timeout_s: float
+        self,
+        outlet_id: str,
+        command_id: str,
+        ack_timeout_s: float,
+        measure_peak: bool = False,
     ) -> dict:
         response = await self._client.post(
             f"/pdu/outlets/{outlet_id}/power-on",
-            json={"command_id": command_id},
+            json={"command_id": command_id, "measure_peak": measure_peak},
             timeout=ack_timeout_s,
         )
+        if response.status_code == 409:
+            raise RecorderBusy(
+                f"PDU refused command {command_id}: shared recorder is busy"
+            )
         response.raise_for_status()
         return response.json()
 
@@ -50,6 +63,19 @@ class PduClient:
         response = await self._client.get(
             f"/pdu/outlets/{outlet_id}/commands/{command_id}"
         )
+        if response.status_code == 404:
+            return None
+        response.raise_for_status()
+        return response.json()
+
+    async def get_measurement(self, command_id: str) -> dict | None:
+        """Fetch the peak-measurement session for one command.
+
+        Returns ``None`` when the PDU has no session for this command id;
+        that is ambiguous (the command may not have arrived yet), not proof
+        of anything.
+        """
+        response = await self._client.get(f"/pdu/measurements/{command_id}")
         if response.status_code == 404:
             return None
         response.raise_for_status()

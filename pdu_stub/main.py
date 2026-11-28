@@ -4,6 +4,12 @@ It models one relay per outlet and a configurable power-on command, so the
 restoration API can be exercised against delayed starts, lost acknowledgements
 and rejected commands without any real hardware.
 
+It also models a single shared current recorder: a power-on command with
+``measure_peak=true`` attaches the recorder and replays configurable sample
+currents from the moment the outlet goes live. Sampling can be interrupted
+(a newer command on the same outlet, or a configured sample limit) and the
+peak report can be delayed past the end of sampling.
+
 This service is only meant for local development and the Docker Compose demo.
 """
 
@@ -15,9 +21,20 @@ import uuid
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from .measurement import (
+    DEFAULT_SAMPLE_AMPS,
+    RECORDER_ATTACHED,
+    MeasurementSession,
+    interrupt,
+    session_status,
+)
+
 Mode = Literal["ok", "delayed", "lost_ack", "rejected", "lost_ack_rejected"]
+
+REJECTED_MODES = ("rejected", "lost_ack_rejected")
 
 
 class OutletSettings(BaseModel):
@@ -29,10 +46,23 @@ class OutletSettings(BaseModel):
     power_on_delay_s: float = Field(default=0.0, ge=0)
     # Extra time after the outlet is live before it is reported stable.
     stable_delay_s: float = Field(default=0.0, ge=0)
+    # Sample currents replayed by the shared recorder once the outlet is
+    # live. Empty means the default inrush profile is used.
+    sample_amps: list[float] = Field(default_factory=list)
+    # Interval between replayed samples.
+    sample_interval_s: float = Field(default=0.2, gt=0)
+    # Extra delay after sampling ends before the peak report is readable.
+    peak_report_delay_s: float = Field(default=0.0, ge=0)
+    # If set, sampling is interrupted after this many samples: the session
+    # then reports no valid peak.
+    interrupt_after_samples: int | None = Field(default=None, ge=0)
 
 
 class PowerOnBody(BaseModel):
     command_id: str | None = None
+    # Attach the shared recorder and measure the inrush peak for this
+    # command. Refused with 409 while the recorder is attached elsewhere.
+    measure_peak: bool = False
 
 
 class CommandRecord(BaseModel):
@@ -51,8 +81,9 @@ class OutletRecord(BaseModel):
     commands: list[CommandRecord] = Field(default_factory=list)
 
 
-app = FastAPI(title="PDU stand-in", version="0.1.0")
+app = FastAPI(title="PDU stand-in", version="0.2.0")
 app.state.outlets = {}
+app.state.measurements = {}
 
 
 def _outlet(outlet_id: str) -> OutletRecord:
@@ -65,7 +96,7 @@ def _outlet(outlet_id: str) -> OutletRecord:
 
 def _command_status(command: CommandRecord, now: float) -> tuple[str, bool, bool]:
     """Return (status, executed, terminal)."""
-    if command.mode in ("rejected", "lost_ack_rejected"):
+    if command.mode in REJECTED_MODES:
         return "not_executed_terminal", False, True
     if now < command.power_on_at:
         return "pending", False, False
@@ -88,7 +119,7 @@ def _outlet_status(outlet: OutletRecord, now: float) -> dict:
             "terminal": terminal,
             "reason": latest.reason,
         }
-        if latest.mode not in ("rejected", "lost_ack_rejected") and now >= latest.power_on_at:
+        if latest.mode not in REJECTED_MODES and now >= latest.power_on_at:
             power = "on"
             stable = now >= latest.stable_at
     return {
@@ -100,6 +131,19 @@ def _outlet_status(outlet: OutletRecord, now: float) -> dict:
     }
 
 
+def _recorder_holder(now: float, exclude_outlet: str | None = None) -> dict | None:
+    """The session currently attaching the shared recorder, if any."""
+    for session in app.state.measurements.values():
+        if exclude_outlet is not None and session.outlet_id == exclude_outlet:
+            continue
+        if session_status(session, now)["state"] in RECORDER_ATTACHED:
+            return {
+                "command_id": session.command_id,
+                "outlet_id": session.outlet_id,
+            }
+    return None
+
+
 @app.get("/healthz")
 async def healthz() -> dict:
     return {"status": "ok"}
@@ -108,6 +152,7 @@ async def healthz() -> dict:
 @app.post("/pdu/reset")
 async def reset() -> dict:
     app.state.outlets = {}
+    app.state.measurements = {}
     return {"status": "reset"}
 
 
@@ -144,17 +189,102 @@ async def get_command(outlet_id: str, command_id: str) -> dict:
     raise HTTPException(status_code=404, detail="command not found")
 
 
+@app.get("/pdu/measurements/{command_id}")
+async def get_measurement(command_id: str) -> dict:
+    session = app.state.measurements.get(command_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="measurement not found")
+    return session_status(session, time.monotonic())
+
+
+@app.get("/pdu/recorder")
+async def get_recorder() -> dict:
+    holder = _recorder_holder(time.monotonic())
+    return {
+        "busy": holder is not None,
+        "command_id": holder["command_id"] if holder else None,
+        "outlet_id": holder["outlet_id"] if holder else None,
+    }
+
+
 @app.post("/pdu/outlets/{outlet_id}/power-on")
-async def power_on(outlet_id: str, body: PowerOnBody | None = None) -> dict:
+async def power_on(outlet_id: str, body: PowerOnBody | None = None):
     outlet = _outlet(outlet_id)
     settings = outlet.settings
     command_id = (body.command_id if body and body.command_id else str(uuid.uuid4()))
+    measure_peak = bool(body and body.measure_peak)
     now = time.monotonic()
 
-    reason = None
-    if settings.mode in ("rejected", "lost_ack_rejected"):
-        reason = "relay interlock open"
+    rejected = settings.mode in REJECTED_MODES
+    measurement: MeasurementSession | None = None
 
+    if not rejected:
+        if measure_peak:
+            # The recorder is a single shared instrument. A session on this
+            # outlet is about to be superseded by the new command, so only a
+            # session on another outlet blocks us.
+            holder = _recorder_holder(now, exclude_outlet=outlet_id)
+            if holder is not None:
+                return JSONResponse(
+                    status_code=409,
+                    content={
+                        "detail": "shared recorder is busy",
+                        "code": "recorder_busy",
+                        "holder": holder,
+                    },
+                )
+        command = CommandRecord(
+            command_id=command_id,
+            mode=settings.mode,
+            created_at=now,
+            power_on_at=now + settings.power_on_delay_s,
+            stable_at=now + settings.power_on_delay_s + settings.stable_delay_s,
+            ack_delay_s=settings.ack_delay_s,
+            reason=None,
+        )
+        outlet.commands.append(command)
+        # A newer command power-cycles the outlet: any earlier sampling on
+        # this outlet is cut short and reports no valid peak.
+        for session in app.state.measurements.values():
+            if session.outlet_id == outlet_id and session.command_id != command_id:
+                if session_status(session, now)["state"] in RECORDER_ATTACHED:
+                    interrupt(
+                        session, now, f"superseded by command {command_id}"
+                    )
+        if measure_peak:
+            measurement = MeasurementSession(
+                command_id=command_id,
+                outlet_id=outlet_id,
+                created_at=now,
+                start_at=command.power_on_at,
+                sample_amps=list(settings.sample_amps) or list(DEFAULT_SAMPLE_AMPS),
+                sample_interval_s=settings.sample_interval_s,
+                peak_report_delay_s=settings.peak_report_delay_s,
+                interrupt_after_samples=settings.interrupt_after_samples,
+            )
+            app.state.measurements[command_id] = measurement
+
+        if settings.mode == "lost_ack":
+            # Simulate an acknowledgement that never reaches the caller.
+            await asyncio.sleep(settings.ack_delay_s or 30.0)
+        elif settings.ack_delay_s > 0:
+            await asyncio.sleep(settings.ack_delay_s)
+
+        response = {
+            "outlet_id": outlet_id,
+            "command_id": command_id,
+            "accepted": True,
+            "executed": True,
+            "terminal": False,
+            "reason": None,
+        }
+        if measurement is not None:
+            response["measurement"] = session_status(
+                measurement, time.monotonic()
+            )
+        return response
+
+    reason = "relay interlock open"
     command = CommandRecord(
         command_id=command_id,
         mode=settings.mode,
@@ -166,31 +296,15 @@ async def power_on(outlet_id: str, body: PowerOnBody | None = None) -> dict:
     )
     outlet.commands.append(command)
 
-    if settings.mode in ("rejected", "lost_ack_rejected"):
-        # A lost rejection never answers; the API has to discover the terminal
-        # outcome by polling the command.
-        if settings.mode == "lost_ack_rejected":
-            await asyncio.sleep(settings.ack_delay_s or 30.0)
-        return {
-            "outlet_id": outlet_id,
-            "command_id": command_id,
-            "accepted": False,
-            "executed": False,
-            "terminal": True,
-            "reason": reason,
-        }
-
-    if settings.mode == "lost_ack":
-        # Simulate an acknowledgement that never reaches the caller.
+    # A lost rejection never answers; the API has to discover the terminal
+    # outcome by polling the command.
+    if settings.mode == "lost_ack_rejected":
         await asyncio.sleep(settings.ack_delay_s or 30.0)
-    elif settings.ack_delay_s > 0:
-        await asyncio.sleep(settings.ack_delay_s)
-
     return {
         "outlet_id": outlet_id,
         "command_id": command_id,
-        "accepted": True,
-        "executed": True,
-        "terminal": False,
-        "reason": None,
+        "accepted": False,
+        "executed": False,
+        "terminal": True,
+        "reason": reason,
     }
